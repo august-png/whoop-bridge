@@ -1,29 +1,38 @@
 #!/usr/bin/env python3
-"""WHOOP Safe Local Bridge Daemon.
+"""WHOOP Permanent Background Bridge Daemon.
 
-Zero remote code execution capability.
-Only talks to WHOOP over Bluetooth Low Energy (BLE) and logs biometrics locally.
+- Auto-reconnects to your pinned strap UUID without needing pairing mode or taps.
+- Runs silently in the background via macOS launchd.
+- Automatically saves live HR into local SQLite database.
 """
 import asyncio
 import os
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
+from bleak import BleakScanner, BleakClient
 
-try:
-    from bleak import BleakScanner, BleakClient
-except ImportError:
-    print("Error: 'bleak' is required. Run: pip install bleak")
-    sys.exit(1)
-
-# Standard Bluetooth SIG Heart Rate Service UUID
-HR_SERVICE_UUID = "0000180d-0000-1000-8000-00805f9b34fb"
-HR_MEASUREMENT_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
-
-# Storage
+HR_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
 DB_DIR = os.path.expanduser("~/whoop_bridge_data")
 DB_PATH = os.path.join(DB_DIR, "whoop_local.db")
+CONFIG_PATH = os.path.join(DB_DIR, "strap_uuid.txt")
+
+
+def get_pinned_uuid() -> str:
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "r") as f:
+            val = f.read().strip()
+            if val:
+                return val
+    # Default discovered UUID from earlier connection
+    return "8543FEBA-E1E1-0AB6-3B59-FF54606C0250"
+
+
+def save_pinned_uuid(uuid_str: str):
+    os.makedirs(DB_DIR, exist_ok=True)
+    with open(CONFIG_PATH, "w") as f:
+        f.write(uuid_str.strip())
 
 
 def init_local_db():
@@ -39,16 +48,7 @@ def init_local_db():
         conn.commit()
 
 
-def save_hr_reading(bpm: int):
-    ts = int(time.time())
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("INSERT OR IGNORE INTO hr_stream (ts, bpm) VALUES (?, ?)", (ts, bpm))
-        conn.commit()
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] Live HR: {bpm} bpm (saved to DB)")
-
-
 def hr_notification_handler(sender, data: bytearray):
-    # Standard BT SIG 0x2A37 Heart Rate Measurement format
     flags = data[0]
     is_16bit = bool(flags & 0x01)
     if is_16bit and len(data) >= 3:
@@ -57,43 +57,45 @@ def hr_notification_handler(sender, data: bytearray):
         bpm = data[1]
     else:
         return
-    save_hr_reading(bpm)
+
+    ts = int(time.time())
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT OR IGNORE INTO hr_stream (ts, bpm) VALUES (?, ?)", (ts, bpm))
+        conn.commit()
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] Live HR: {bpm} bpm (saved to DB)")
 
 
-async def run_bridge():
+async def permanent_loop():
     init_local_db()
-    print("=" * 50)
-    print("WHOOP SAFE LOCAL BRIDGE")
-    print(f"Local Database: {DB_PATH}")
-    print("=" * 50)
-    print("Scanning for WHOOP strap...")
+    strap_uuid = get_pinned_uuid()
+    save_pinned_uuid(strap_uuid)
 
-    devices = await BleakScanner.discover(timeout=7.0)
-    whoop_device = None
-    for d in devices:
-        name = (d.name or "").lower()
-        if "whoop" in name:
-            whoop_device = d
-            break
+    print("=" * 55)
+    print("WHOOP PERMANENT BACKGROUND BRIDGE")
+    print(f"Target Strap UUID: {strap_uuid}")
+    print(f"Local Database:   {DB_PATH}")
+    print("Zero-touch: No strap tapping or pairing mode required.")
+    print("=" * 55)
 
-    if not whoop_device:
-        print("No WHOOP found in pairing mode.")
-        print("Tip: Close the official WHOOP phone app, then tap your strap repeatedly until LEDs pulse blue.")
-        return
-
-    print(f"Found WHOOP: {whoop_device.name} [{whoop_device.address}]")
-    print("Connecting...")
-
-    async with BleakClient(whoop_device.address) as client:
-        print("Connected!")
-        await client.start_notify(HR_MEASUREMENT_UUID, hr_notification_handler)
-        print("Streaming live vitals. Press Ctrl+C to stop.")
-        while client.is_connected:
-            await asyncio.sleep(1)
+    while True:
+        try:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Attempting direct connection to {strap_uuid}...")
+            # Direct CoreBluetooth retrieval by UUID - no broadcast scan required
+            async with BleakClient(strap_uuid, timeout=12.0) as client:
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] ✅ Connected to strap! Subscribing to vitals...")
+                await client.start_notify(HR_UUID, hr_notification_handler)
+                
+                while client.is_connected:
+                    await asyncio.sleep(2)
+                
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] Connection lost. Reconnecting silently...")
+        except Exception as e:
+            # Strap out of range or in sleep state - wait 5s and retry quietly
+            await asyncio.sleep(5)
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(run_bridge())
+        asyncio.run(permanent_loop())
     except KeyboardInterrupt:
-        print("\nBridge stopped cleanly.")
+        print("\nBridge stopped.")
