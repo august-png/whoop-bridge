@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""WHOOP Hardware Tester: Detects strap generation, inspects services, and tests haptic motor buzz."""
+"""WHOOP Hardware Tester: Full Wake Alarm & RTC Scheduling Test."""
 import asyncio
 import os
 import sys
+import time
 import zlib
 from bleak import BleakScanner, BleakClient
 
@@ -47,14 +48,14 @@ def crc32_le(data: bytes) -> bytes:
     val = zlib.crc32(data) & 0xFFFFFFFF
     return val.to_bytes(4, "little")
 
-def build_whoop4_frame(cmd: int, payload: bytes = b"\x00", seq: int = 0, ptype: int = 35) -> bytes:
+def build_whoop4_frame(cmd: int, payload: bytes = b"\x00", seq: int = 1, ptype: int = 35) -> bytes:
     inner = bytes([ptype, seq, cmd]) + payload
     decl_len = len(inner) + 4
     hdr_bytes = bytes([decl_len & 0xFF, (decl_len >> 8) & 0xFF])
     c8 = crc8(hdr_bytes)
     return b"\xAA" + hdr_bytes + bytes([c8]) + inner + crc32_le(inner)
 
-def build_whoop5_frame(cmd: int, payload: bytes = b"\x00", seq: int = 0, ptype: int = 35) -> bytes:
+def build_whoop5_frame(cmd: int, payload: bytes = b"\x00", seq: int = 1, ptype: int = 35) -> bytes:
     inner = bytes([ptype, seq, cmd]) + payload
     pad = (4 - len(inner) % 4) % 4
     if pad > 0:
@@ -66,9 +67,9 @@ def build_whoop5_frame(cmd: int, payload: bytes = b"\x00", seq: int = 0, ptype: 
     return hdr + c16_bytes + inner + crc32_le(inner)
 
 async def test_strap():
-    print("=" * 45)
-    print("WHOOP STRAP HARDWARE & HAPTIC TESTER")
-    print("=" * 45)
+    print("=" * 50)
+    print("WHOOP WAKE ALARM & CONTINUOUS HAPTIC TESTER")
+    print("=" * 50)
     print("Scanning for WHOOP strap...")
     devices = await BleakScanner.discover(timeout=7.0)
     whoop = next((d for d in devices if d.name and "whoop" in d.name.lower()), None)
@@ -76,7 +77,7 @@ async def test_strap():
         print("❌ WHOOP not found. Make sure strap is in pairing mode (LEDs pulsing blue).")
         return
 
-    print(f"Connecting to {whoop.name} [{whoop.address}]...")
+    print(f"Connecting to {whoop.name}...")
     async with BleakClient(whoop.address) as client:
         print("✅ Connected!")
         services = {s.uuid.lower(): s for s in client.services}
@@ -91,39 +92,46 @@ async def test_strap():
             generation = "WHOOP 4.0"
             cmd_uuid = "61080002-8d6d-82b8-614a-1c8cb0f8dcc6"
         else:
-            generation = "Unknown (Standard BT)"
+            generation = "Unknown"
             cmd_uuid = None
 
-        print(f"✅ Hardware Detected: {generation}")
-
-        # Check Battery Service (0x180F)
-        bat_char = "00002a19-0000-1000-8000-00805f9b34fb"
-        try:
-            bat_val = await client.read_gatt_char(bat_char)
-            print(f"🔋 Battery Level: {bat_val[0]}%")
-        except Exception:
-            print("🔋 Battery Level: (Unavailable without bond)")
+        print(f"Hardware: {generation}")
 
         if not cmd_uuid:
-            print("Command characteristic not found.")
+            print("Command characteristic missing.")
             return
 
-        print("\nTriggering Haptic Buzz Test (3 pulses on your wrist)...")
+        print("\nFiring RUN_ALARM (Strap's native wake alarm train)...")
+        # Command 68: RUN_ALARM (triggers the persistent wake alarm on firmware)
         if is_whoop5:
-            # 5.0 Maverick haptic notify payload: opcode 0x13, notify effects 47,152, 3 loops
-            payload = bytes([0x01, 47, 152, 0, 0, 0, 0, 0, 0, 0, 0, 2])
-            frame = build_whoop5_frame(cmd=0x13, payload=payload)
+            # 5.0 REVISION_2 [0x02, alarmId=1]
+            frame_alarm = build_whoop5_frame(cmd=68, payload=bytes([0x02, 0x01]), seq=1)
         else:
-            # 4.0 Haptics pattern 2, 3 loops
-            payload = bytes([2, 3, 0, 0, 0])
-            frame = build_whoop4_frame(cmd=79, payload=payload)
+            # 4.0 [alarmId=1]
+            frame_alarm = build_whoop4_frame(cmd=68, payload=bytes([0x01]), seq=1)
 
         try:
-            await client.write_gatt_char(cmd_uuid, frame, response=True)
-            print("🚀 Buzz command sent successfully! Did your wrist vibrate?")
+            await client.write_gatt_char(cmd_uuid, frame_alarm, response=True)
+            print("🚀 RUN_ALARM command sent!")
         except Exception as e:
-            print(f"Note: Command write returned: {e}")
-            print("If bond was requested, accept the macOS Bluetooth pairing prompt.")
+            print(f"Write error: {e}")
+
+        # Also send the extended 8-loop wake train so it keeps buzzing
+        print("Triggering extended wake sequence (8 repeated pulses)...")
+        if is_whoop5:
+            # Opcode 0x13, notify waveform, 8 loops (overallLoop = 7)
+            wake_haptics = bytes([0x01, 47, 152, 0, 0, 0, 0, 0, 0, 0, 0, 7])
+            frame_haptics = build_whoop5_frame(cmd=0x13, payload=wake_haptics, seq=2)
+        else:
+            # Opcode 79, patternId 2, 8 loops
+            wake_haptics = bytes([2, 8, 0, 0, 0])
+            frame_haptics = build_whoop4_frame(cmd=79, payload=wake_haptics, seq=2)
+
+        try:
+            await client.write_gatt_char(cmd_uuid, frame_haptics, response=True)
+            print("🚀 Full wake train dispatched! Your strap should buzz strongly in repeated alarm pulses.")
+        except Exception as e:
+            print(f"Write error: {e}")
 
 if __name__ == "__main__":
     asyncio.run(test_strap())
