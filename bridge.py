@@ -313,9 +313,10 @@ async def cloud_polling_worker(client: BleakClient):
 
                     if action == "set_alarm":
                         wake_epoch = payload.get("wake_epoch_ms")
+                        hour = int(payload.get("hour", 9))
+                        minute = int(payload.get("minute", 0))
                         if not wake_epoch:
-                            # Default 10 AM tomorrow
-                            target = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
+                            target = datetime.now().replace(hour=hour, minute=minute, second=0, microsecond=0)
                             if target <= datetime.now():
                                 target += timedelta(days=1)
                             wake_epoch = int(target.timestamp() * 1000)
@@ -328,14 +329,12 @@ async def cloud_polling_worker(client: BleakClient):
                         res_payload = {"id": cid, "status": "success", "detail": f"Drained {count} historical records"}
 
                     elif action == "buzz":
-                        # Maverick buzz
                         buzz_body = bytes([0x01, 47, 152, 0, 0, 0, 0, 0, 0, 0, 0, 2])
                         await client.write_gatt_char(W5_CMD, build_puffin_command(0x13, payload=buzz_body), response=True)
                         res_payload = {"id": cid, "status": "success", "detail": "Haptic buzz executed"}
                     else:
                         res_payload = {"id": cid, "status": "unknown_action"}
 
-                    # Report result back to cloud
                     try:
                         rdata = json.dumps(res_payload).encode("utf-8")
                         rreq = urllib.request.Request(CLOUD_RES_URL, data=rdata, headers={"Content-Type": "application/json"}, method="POST")
@@ -361,7 +360,6 @@ async def main_loop():
             async with BleakClient(strap_uuid, timeout=15.0) as client:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] ✅ Connected to WHOOP!", flush=True)
 
-                # Subscribe to all channels
                 for u in W5_NOTIFY:
                     try:
                         await client.start_notify(u, notify_frame_handler(u))
@@ -373,14 +371,11 @@ async def main_loop():
                 except Exception:
                     pass
 
-                # Open puffin session
                 await client.write_gatt_char(W5_CMD, WHOOP5_CLIENT_HELLO, response=True)
                 await asyncio.sleep(0.5)
 
-                # Sync clock automatically on every connect
                 await sync_rtc_clock(client)
 
-                # Start background command poller
                 poller_task = asyncio.create_task(cloud_polling_worker(client))
 
                 while client.is_connected:
