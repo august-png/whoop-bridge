@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""WHOOP Unified Autonomous Daemon with Two-Way Over-the-Air Command Execution.
+"""WHOOP Unified Autonomous Daemon with Automatic Flash Drain on Connect.
 
 Capabilities:
-1. Direct CoreBluetooth link using pinned strap UUID (zero-touch).
-2. Live HR stream logging to local SQLite and cloud server.
-3. Over-the-Air Command Execution (polls Cloud Agent for actions like set_alarm, sync_history).
-4. Automatic RTC clock synchronization on connect.
-5. Complete 14-day flash historical offloader with multi-channel notify and cursor ACKs.
+1. Auto-connects to pinned strap UUID.
+2. Synchronizes RTC clock on connect.
+3. AUTOMATICALLY drains strap flash memory (Command 22) on every connection to capture
+   offline workouts, rucks, and sleep sessions.
+4. Continuous live 1 Hz HR streaming.
+5. Two-way OTA command polling.
 """
 import asyncio
 import json
@@ -42,15 +43,12 @@ CLOUD_RES_URL = f"{CLOUD_HOST}/whoop/command_result"
 
 WHOOP5_CLIENT_HELLO = bytes.fromhex("aa0108000001e67123019101363e5c8d")
 
-# Globals
 latest_bpm = None
 hr_buffer = []
-client_global = None
 ack_queue = asyncio.Queue()
 history_records = []
 is_offloading = False
 
-# CRC Helpers
 def crc16_modbus(data: bytes) -> int:
     crc = 0xFFFF
     for b in data:
@@ -168,9 +166,8 @@ def process_incoming_frame(frame: bytes):
             pass
 
 async def sync_rtc_clock(client: BleakClient):
-    """Sets the strap Real-Time Clock to the current Unix timestamp."""
     now_ts = int(time.time())
-    body = now_ts.to_bytes(4, "little") + bytes(4)  # 8 bytes LE
+    body = now_ts.to_bytes(4, "little") + bytes(4)
     frame = build_puffin_command(cmd=10, payload=body)
     try:
         await client.write_gatt_char(W5_CMD, frame, response=True)
@@ -179,7 +176,6 @@ async def sync_rtc_clock(client: BleakClient):
         print(f"Clock sync error: {e}", flush=True)
 
 async def arm_strap_alarm(client: BleakClient, wake_epoch_ms: int):
-    """Arms the on-board RTC hardware alarm (cmd 66)."""
     seconds = int(wake_epoch_ms // 1000)
     subseconds = int((wake_epoch_ms % 1000) * 32768 // 1000)
     effects = bytes([47, 152, 0, 0, 0, 0, 0, 0])
@@ -197,22 +193,28 @@ async def arm_strap_alarm(client: BleakClient, wake_epoch_ms: int):
     return dt_str
 
 async def execute_flash_offload(client: BleakClient):
-    """Drains the 14-day flash buffer with cursor ACKs."""
     global is_offloading, history_records, ack_queue
     is_offloading = True
     history_records.clear()
-    print("🚀 Triggering full historical offload (Command 22)...", flush=True)
+    print("🚀 Auto-draining strap flash memory (Command 22)...", flush=True)
 
-    # Sync clock first
     await sync_rtc_clock(client)
 
-    # Turn off realtime flood
-    await client.write_gatt_char(W5_CMD, build_puffin_command(3, payload=b"\x00"), response=False)
-    await client.write_gatt_char(W5_CMD, build_puffin_command(63, payload=b"\x00"), response=False)
+    # Turn off realtime flood during historical transfer
+    try:
+        await client.write_gatt_char(W5_CMD, build_puffin_command(3, payload=b"\x00"), response=False)
+        await client.write_gatt_char(W5_CMD, build_puffin_command(63, payload=b"\x00"), response=False)
+    except Exception:
+        pass
     await asyncio.sleep(0.5)
 
     # Request offload
-    await client.write_gatt_char(W5_CMD, build_puffin_command(22, payload=b"\x00"), response=False)
+    try:
+        await client.write_gatt_char(W5_CMD, build_puffin_command(22, payload=b"\x00"), response=False)
+    except Exception as e:
+        print(f"Offload request failed: {e}", flush=True)
+        is_offloading = False
+        return 0
 
     async def ack_runner():
         seq = 50
@@ -244,22 +246,19 @@ async def execute_flash_offload(client: BleakClient):
     is_offloading = False
     ack_t.cancel()
 
-    # Re-enable live HR
     try:
         await client.write_gatt_char(W5_CMD, build_puffin_command(3, payload=b"\x01"), response=False)
     except Exception:
         pass
 
-    print(f"✅ Historical drain completed: {len(history_records)} records.", flush=True)
+    print(f"✅ Auto-drain completed: {len(history_records)} records.", flush=True)
 
     if history_records:
         history_records.sort(key=lambda x: x[0])
-        # Save to local SQLite
         with sqlite3.connect(DB_PATH) as conn:
             conn.executemany("INSERT OR IGNORE INTO hr_stream (ts, bpm) VALUES (?, ?)", history_records)
             conn.commit()
 
-        # Push to cloud
         for i in range(0, len(history_records), 250):
             chunk = history_records[i : i + 250]
             payload = {
@@ -277,12 +276,9 @@ async def execute_flash_offload(client: BleakClient):
     return len(history_records)
 
 async def cloud_polling_worker(client: BleakClient):
-    """Periodically pushes live metrics and polls for over-the-air commands."""
     global hr_buffer, latest_bpm
     while client.is_connected:
         await asyncio.sleep(10)
-        
-        # 1. Push live HR
         if latest_bpm is not None and not is_offloading:
             batch = list(hr_buffer)
             hr_buffer.clear()
@@ -299,7 +295,6 @@ async def cloud_polling_worker(client: BleakClient):
             except Exception:
                 pass
 
-        # 2. Poll for pending commands
         try:
             req = urllib.request.Request(CLOUD_CMD_URL, method="GET")
             with urllib.request.urlopen(req, timeout=5) as resp:
@@ -308,8 +303,6 @@ async def cloud_polling_worker(client: BleakClient):
                     cid = c.get("id")
                     action = c.get("action")
                     payload = c.get("payload") or {}
-
-                    print(f"📥 Received OTA command: {action} (ID: {cid})", flush=True)
 
                     if action == "set_alarm":
                         wake_epoch = payload.get("wake_epoch_ms")
@@ -375,6 +368,10 @@ async def main_loop():
                 await asyncio.sleep(0.5)
 
                 await sync_rtc_clock(client)
+
+                # TRIGGER AUTOMATIC FLASH DRAIN ON CONNECT!
+                print("⚡ Automatically draining strap flash buffer...", flush=True)
+                await execute_flash_offload(client)
 
                 poller_task = asyncio.create_task(cloud_polling_worker(client))
 
