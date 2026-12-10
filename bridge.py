@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""WHOOP Unified Autonomous Daemon with Automatic Flash Drain on Connect.
+"""WHOOP Unified Autonomous Daemon with Exact V18 Puffin Offload Decoding.
 
-Capabilities:
-1. Auto-connects to pinned strap UUID.
-2. Synchronizes RTC clock on connect.
-3. AUTOMATICALLY drains strap flash memory (Command 22) on every connection to capture
-   offline workouts, rucks, and sleep sessions.
-4. Continuous live 1 Hz HR streaming.
-5. Two-way OTA command polling.
+Offsets for WHOOP 5.0 (Puffin envelope):
+- frame[8]: ptype (47 = HISTORICAL_DATA)
+- frame[9]: hist_version (18 = V18 biometric layout)
+- frame[15:19]: unix timestamp (u32 LE)
+- frame[22]: heart_rate (u8 bpm)
 """
 import asyncio
 import json
@@ -155,14 +153,23 @@ def process_incoming_frame(frame: bytes):
         return
     if ptype == 47:  # HISTORICAL_DATA
         try:
-            unix_ts = struct.unpack("<I", frame[10:14])[0]
-            bpm = frame[14]
+            ver = frame[9] if len(frame) > 9 else 0
+            if ver == 18 and len(frame) >= 23:
+                # Correct V18 layout: unix@15, hr@22
+                unix_ts = struct.unpack("<I", frame[15:19])[0]
+                bpm = frame[22]
+            elif len(frame) >= 19:
+                unix_ts = struct.unpack("<I", frame[15:19])[0]
+                bpm = frame[22] if len(frame) > 22 else frame[19]
+            else:
+                return
+
             if 1700000000 <= unix_ts <= time.time() + 86400 and bpm > 0:
                 history_records.append((unix_ts, bpm))
-                if len(history_records) % 100 == 0:
+                if len(history_records) % 50 == 0:
                     dt = datetime.fromtimestamp(unix_ts).strftime("%m-%d %H:%M:%S")
                     print(f"[{dt}] Offloaded History: {bpm} bpm ({len(history_records)} records)", flush=True)
-        except Exception:
+        except Exception as e:
             pass
 
 async def sync_rtc_clock(client: BleakClient):
@@ -200,7 +207,6 @@ async def execute_flash_offload(client: BleakClient):
 
     await sync_rtc_clock(client)
 
-    # Turn off realtime flood during historical transfer
     try:
         await client.write_gatt_char(W5_CMD, build_puffin_command(3, payload=b"\x00"), response=False)
         await client.write_gatt_char(W5_CMD, build_puffin_command(63, payload=b"\x00"), response=False)
@@ -208,7 +214,6 @@ async def execute_flash_offload(client: BleakClient):
         pass
     await asyncio.sleep(0.5)
 
-    # Request offload
     try:
         await client.write_gatt_char(W5_CMD, build_puffin_command(22, payload=b"\x00"), response=False)
     except Exception as e:
@@ -369,7 +374,6 @@ async def main_loop():
 
                 await sync_rtc_clock(client)
 
-                # TRIGGER AUTOMATIC FLASH DRAIN ON CONNECT!
                 print("⚡ Automatically draining strap flash buffer...", flush=True)
                 await execute_flash_offload(client)
 
