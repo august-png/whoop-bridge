@@ -1,5 +1,17 @@
 import Foundation
 
+private func formatSyncDate(_ date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd"
+    return formatter.string(from: date)
+}
+
+private func formatSyncTime(_ date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "HH:mm:ss"
+    return formatter.string(from: date)
+}
+
 class CloudSyncManager: ObservableObject {
     @Published var lastSyncStatus = "Connecting..."
     @Published var syncedCount = 0
@@ -38,7 +50,7 @@ class CloudSyncManager: ObservableObject {
 
         let payload: [String: Any] = [
             "live_hr": bt.currentBPM,
-            "day": formatDate(Date()),
+            "day": formatSyncDate(Date()),
             "hr_samples": batch
         ]
 
@@ -53,10 +65,10 @@ class CloudSyncManager: ObservableObject {
         URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
             DispatchQueue.main.async {
                 if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
-                    self?.lastSyncStatus = "Live Synced (\(formatTime(Date())))"
+                    self?.lastSyncStatus = "Live Synced (\(formatSyncTime(Date())))"
                     self?.syncedCount += batch.count
                 } else {
-                    self?.lastSyncStatus = "Sync Error: \(error?.localizedDescription ?? "Network")"
+                    self?.lastSyncStatus = "Sync Error: \(error?.localizedDescription ?? "HTTP error")"
                 }
             }
         }.resume()
@@ -66,7 +78,8 @@ class CloudSyncManager: ObservableObject {
         guard let url = URL(string: "\(cloudHost)/whoop/commands") else { return }
 
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let self = self, let data = data,
+            guard let self = self,
+                  let data = data,
                   let jsonArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
 
             for cmd in jsonArray {
@@ -102,17 +115,5 @@ class CloudSyncManager: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
         URLSession.shared.dataTask(with: request).resume()
-    }
-
-    private func formatDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
-    }
-
-    private func formatTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: date)
     }
 }
